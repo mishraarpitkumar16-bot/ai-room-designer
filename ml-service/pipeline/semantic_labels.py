@@ -1,0 +1,38 @@
+ROOM_OBJECT_LABELS = [
+    "sofa",
+    "chair",
+    "table",
+    "coffee_table",
+    "bed",
+    "lamp",
+    "rug",
+    "plant",
+    "wall_art",
+    "storage",
+    "decor",
+    "curtain",
+    "floor",
+    "wall",
+    "ceiling",
+    "window",
+]
+
+LABEL_PROMPTS = {
+    "sofa": "a photo of a sofa in a room",
+    "chair": "a photo of a chair in a room",
+    "table": "a photo of a table in a room",
+    "coffee_table": "a photo of a coffee table in a room",
+    "bed": "a photo of a bed in a room",
+    "lamp": "a photo of a lamp in a room",
+    "rug": "a photo of a rug on the floor",
+    "plant": "a photo of an indoor plant",
+    "wall_art": "a photo of wall art or wall frame",
+    "storage": "a photo of a cabinet, shelf, or storage unit",
+    "decor": "a photo of a room decor object",
+    "curtain": "a photo of a curtain near a window",
+    "floor": "a photo of a room floor, parquet or carpet",
+    "wall": "a photo of a room wall",
+    "ceiling": "a photo of a room ceiling",
+    "window": "a photo of a window in a room",
+}
+

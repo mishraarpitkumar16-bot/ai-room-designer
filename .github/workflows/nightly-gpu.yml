@@ -1,0 +1,291 @@
+name: Nightly GPU Integration
+
+on:
+  schedule:
+    # Runs every day at 02:00 UTC
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-gpu
+  cancel-in-progress: false
+
+jobs:
+  nightly-integration:
+    name: Full ML Integration on GPU Runner
+    runs-on: [self-hosted, linux, x64, gpu, cuda]
+
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/room_ai_nightly
+      REDIS_URL: redis://localhost:6379/0
+      SECRET_KEY: nightly-secret
+      ALGORITHM: HS256
+      ACCESS_TOKEN_EXPIRE_MINUTES: 60
+      STORAGE_ROOT: media
+
+      DEVICE: cuda
+      TORCH_DTYPE: float16
+
+      # Optional model/cache paths
+      HF_HOME: /tmp/hf-cache
+      SAM_CHECKPOINT: checkpoints/sam_vit_b_01ec64.pth
+      SAM_MODEL_TYPE: vit_b
+      CLIP_MODEL_ID: openai/clip-vit-base-patch32
+
+      NEXT_PUBLIC_API_BASE: http://localhost:8000/api/v1
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Set up Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Show runner info
+        run: |
+          uname -a
+          python --version
+          node --version
+          nvidia-smi || true
+
+      - name: Start Postgres
+        run: |
+          docker rm -f room-ai-postgres-nightly || true
+          docker run -d \
+            --name room-ai-postgres-nightly \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD=postgres \
+            -e POSTGRES_DB=room_ai_nightly \
+            -p 5432:5432 \
+            pgvector/pgvector:pg16
+
+      - name: Start Redis
+        run: |
+          docker rm -f room-ai-redis-nightly || true
+          docker run -d \
+            --name room-ai-redis-nightly \
+            -p 6379:6379 \
+            redis:7
+
+      - name: Wait for Postgres
+        run: |
+          python - <<'PY'
+import time
+import socket
+
+for _ in range(60):
+    s = socket.socket()
+    try:
+        s.connect(("127.0.0.1", 5432))
+        print("Postgres port is open")
+        break
+    except Exception:
+        time.sleep(2)
+    finally:
+        s.close()
+else:
+    raise SystemExit("Postgres did not start")
+PY
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          if [ -f requirements-test.txt ]; then pip install -r requirements-test.txt; fi
+
+      - name: Install ML dependencies
+        working-directory: ml-service
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Install Playwright browsers
+        working-directory: frontend
+        run: npx playwright install --with-deps
+
+      - name: Prepare fixture image
+        run: |
+          mkdir -p frontend/e2e/fixtures
+          if [ ! -f frontend/e2e/fixtures/room.jpg ]; then
+            python - <<'PY'
+from PIL import Image, ImageDraw
+img = Image.new("RGB", (960, 640), "white")
+draw = ImageDraw.Draw(img)
+draw.rectangle([80, 120, 300, 400], fill=(210, 200, 190))
+draw.rectangle([360, 260, 620, 420], fill=(170, 150, 130))
+draw.rectangle([700, 100, 860, 260], fill=(200, 220, 230))
+img.save("frontend/e2e/fixtures/room.jpg")
+PY
+          fi
+
+      - name: Start backend
+        working-directory: backend
+        run: |
+          uvicorn main:app --host 0.0.0.0 --port 8000 > ../backend-nightly.log 2>&1 &
+          echo $! > ../backend-nightly.pid
+
+      - name: Start ML worker
+        working-directory: ml-service
+        run: |
+          celery -A worker.celery_app worker --loglevel=info > ../worker-nightly.log 2>&1 &
+          echo $! > ../worker-nightly.pid
+
+      - name: Wait for backend health
+        run: |
+          python - <<'PY'
+import time, urllib.request
+for _ in range(90):
+    try:
+        with urllib.request.urlopen("http://localhost:8000/") as r:
+            print(r.read().decode())
+        print("Backend is up")
+        break
+    except Exception:
+        time.sleep(2)
+else:
+    raise SystemExit("Backend did not start")
+PY
+
+      - name: Warm up ML models
+        continue-on-error: true
+        run: |
+          python - <<'PY'
+import requests
+
+# Optional warmup logic if you later expose a warmup route
+try:
+    r = requests.get("http://localhost:8000/")
+    print("Warmup ping:", r.status_code)
+except Exception as e:
+    print("Warmup skipped:", e)
+PY
+
+      - name: Run backend tests
+        working-directory: backend
+        run: pytest -v
+
+      - name: Run ML tests
+        working-directory: ml-service
+        run: pytest -v
+
+      - name: Run frontend unit tests
+        working-directory: frontend
+        run: npm test -- --runInBand
+
+      - name: Run Playwright E2E
+        working-directory: frontend
+        run: npx playwright test
+
+      - name: Run heavy integration smoke
+        run: |
+          python - <<'PY'
+import time
+import requests
+
+# Register user
+reg = requests.post("http://localhost:8000/api/v1/auth/register", json={
+    "full_name": "Nightly Runner",
+    "email": "nightly@example.com",
+    "password": "StrongPassword123"
+})
+print("register:", reg.status_code, reg.text)
+
+# Upload image
+with open("frontend/e2e/fixtures/room.jpg", "rb") as f:
+    up = requests.post(
+        "http://localhost:8000/api/v1/uploads",
+        files={"image": ("room.jpg", f, "image/jpeg")},
+        data={"user_id": reg.json()["user_id"], "room_type": "living_room"}
+    )
+print("upload:", up.status_code, up.text)
+upload_id = up.json()["upload_id"]
+
+# Generate
+gen = requests.post("http://localhost:8000/api/v1/generate", json={
+    "upload_id": upload_id,
+    "style_name": "modern_minimalist",
+    "custom_prompt": "warm premium wooden textures and elegant lighting",
+    "negative_prompt": "distorted walls, bad perspective, duplicate objects",
+    "num_outputs": 1,
+    "guidance_scale": 7.5,
+    "num_inference_steps": 20
+})
+print("generate:", gen.status_code, gen.text)
+job_id = gen.json()["job_id"]
+
+# Poll
+for i in range(120):
+    r = requests.get(f"http://localhost:8000/api/v1/jobs/{job_id}")
+    r.raise_for_status()
+    body = r.json()
+    print("poll:", body)
+    if body["job_status"] == "completed":
+        break
+    if body["job_status"] == "failed":
+        raise SystemExit(f"Job failed: {body}")
+    time.sleep(5)
+else:
+    raise SystemExit("Timed out waiting for job completion")
+
+# Fetch results
+res = requests.get(f"http://localhost:8000/api/v1/results/{job_id}")
+res.raise_for_status()
+print("results:", res.json())
+
+prod = requests.get(f"http://localhost:8000/api/v1/products/job/{job_id}")
+prod.raise_for_status()
+print("products:", prod.json())
+PY
+
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-playwright-report
+          path: frontend/playwright-report
+          if-no-files-found: ignore
+
+      - name: Upload generated media
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-generated-media
+          path: |
+            backend/media
+            ml-service/media
+            media
+          if-no-files-found: ignore
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-service-logs
+          path: |
+            backend-nightly.log
+            worker-nightly.log
+          if-no-files-found: ignore
+
+      - name: Cleanup services
+        if: always()
+        run: |
+          [ -f backend-nightly.pid ] && kill $(cat backend-nightly.pid) || true
+          [ -f worker-nightly.pid ] && kill $(cat worker-nightly.pid) || true
+          docker rm -f room-ai-postgres-nightly || true
+          docker rm -f room-ai-redis-nightly || true

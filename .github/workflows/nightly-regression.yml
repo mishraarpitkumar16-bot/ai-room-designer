@@ -1,0 +1,156 @@
+name: Nightly ML Regression Benchmark
+
+on:
+  schedule:
+    - cron: "30 2 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-regression
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    name: Benchmark on GPU Runner
+    runs-on: [self-hosted, linux, x64, gpu, cuda]
+
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/room_ai_regression
+      REDIS_URL: redis://localhost:6379/0
+      SECRET_KEY: regression-secret
+      ALGORITHM: HS256
+      ACCESS_TOKEN_EXPIRE_MINUTES: 60
+      STORAGE_ROOT: media
+
+      DEVICE: cuda
+      TORCH_DTYPE: float16
+
+      HF_HOME: /tmp/hf-cache
+      SAM_CHECKPOINT: checkpoints/sam_vit_b_01ec64.pth
+      SAM_MODEL_TYPE: vit_b
+      CLIP_MODEL_ID: openai/clip-vit-base-patch32
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Start Postgres
+        run: |
+          docker rm -f room-ai-postgres-reg || true
+          docker run -d \
+            --name room-ai-postgres-reg \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD=postgres \
+            -e POSTGRES_DB=room_ai_regression \
+            -p 5432:5432 \
+            pgvector/pgvector:pg16
+
+      - name: Start Redis
+        run: |
+          docker rm -f room-ai-redis-reg || true
+          docker run -d \
+            --name room-ai-redis-reg \
+            -p 6379:6379 \
+            redis:7
+
+      - name: Install ML dependencies
+        working-directory: ml-service
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install requests pillow
+
+      - name: Prepare benchmark fixtures
+        run: |
+          mkdir -p ml-service/benchmarks/fixtures
+          python - <<'PY'
+from PIL import Image, ImageDraw
+img = Image.new("RGB", (960, 640), "white")
+draw = ImageDraw.Draw(img)
+draw.rectangle([100, 180, 350, 440], fill=(195, 180, 165))
+draw.rectangle([420, 250, 700, 430], fill=(150, 130, 120))
+draw.rectangle([760, 120, 900, 260], fill=(210, 225, 235))
+img.save("ml-service/benchmarks/fixtures/room.jpg")
+PY
+
+      - name: Start backend
+        working-directory: backend
+        run: |
+          pip install -r requirements.txt
+          uvicorn main:app --host 0.0.0.0 --port 8000 > ../regression-backend.log 2>&1 &
+          echo $! > ../regression-backend.pid
+
+      - name: Start worker
+        working-directory: ml-service
+        run: |
+          celery -A worker.celery_app worker --loglevel=info > ../regression-worker.log 2>&1 &
+          echo $! > ../regression-worker.pid
+
+      - name: Wait for backend
+        run: |
+          python - <<'PY'
+import time, urllib.request
+for _ in range(90):
+    try:
+        urllib.request.urlopen("http://localhost:8000/")
+        print("Backend is up")
+        break
+    except Exception:
+        time.sleep(2)
+else:
+    raise SystemExit("Backend did not start")
+PY
+
+      - name: Run benchmark
+        working-directory: ml-service
+        run: |
+          python scripts/benchmark_run.py \
+            --image benchmarks/fixtures/room.jpg \
+            --style modern_minimalist \
+            --outputs 1 \
+            --steps 20 \
+            --out benchmarks/latest_metrics.json
+
+      - name: Compare with baseline
+        working-directory: ml-service
+        run: |
+          python scripts/compare_metrics.py \
+            --baseline benchmarks/baseline_metrics.json \
+            --current benchmarks/latest_metrics.json
+
+      - name: Upload metrics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-regression-metrics
+          path: |
+            ml-service/benchmarks/latest_metrics.json
+            ml-service/benchmarks/latest_report.txt
+          if-no-files-found: ignore
+
+      - name: Upload logs and outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-regression-artifacts
+          path: |
+            regression-backend.log
+            regression-worker.log
+            media
+            backend/media
+            ml-service/media
+          if-no-files-found: ignore
+
+      - name: Cleanup
+        if: always()
+        run: |
+          [ -f regression-backend.pid ] && kill $(cat regression-backend.pid) || true
+          [ -f regression-worker.pid ] && kill $(cat regression-worker.pid) || true
+          docker rm -f room-ai-postgres-reg || true
+          docker rm -f room-ai-redis-reg || true

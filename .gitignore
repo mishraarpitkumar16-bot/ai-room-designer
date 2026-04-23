@@ -1,0 +1,30 @@
+# Dependencies
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+
+# Environment & Sensitive
+.env
+.env.local
+.DS_Store
+
+# Large AI Models / Cache (CRITICAL)
+ml-service/checkpoints/
+ml-service/*.pth
+ml-service/*.safetensors
+ml-service/*.bin
+.cache/
+huggingface/
+
+# Media & Logs
+media/
+backend/media/
+ml-service/media/
+*_log.txt
+*.log
+
+# Project Specific
+.next/
+dist/
+build/

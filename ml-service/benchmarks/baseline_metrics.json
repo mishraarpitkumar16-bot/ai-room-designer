@@ -1,0 +1,41 @@
+{
+  "benchmark_version": "1.0",
+  "scenario": {
+    "style_name": "modern_minimalist",
+    "num_outputs": 1,
+    "num_inference_steps": 20
+  },
+  "image": {
+    "width": 960,
+    "height": 640
+  },
+  "timings": {
+    "total_seconds": 42.0,
+    "preprocess_seconds": 0.4,
+    "segmentation_seconds": 3.2,
+    "depth_seconds": 1.8,
+    "generation_seconds": 31.5,
+    "ranking_seconds": 0.2,
+    "product_matching_seconds": 2.1
+  },
+  "mask_metrics": {
+    "mask_coverage_ratio": 0.24,
+    "semantic_region_count": 4
+  },
+  "product_metrics": {
+    "matched_product_count": 9,
+    "matched_regions": 3
+  },
+  "system": {
+    "device": "cuda",
+    "torch_dtype": "float16",
+    "gpu_name": "NVIDIA GPU",
+    "max_memory_allocated_mb": 5200
+  },
+  "outputs": {
+    "generated_count": 1,
+    "result_hashes": [
+      "sha256:examplehash"
+    ]
+  }
+}
